@@ -287,6 +287,41 @@ Each pass takes up to five finished runs that have no figures yet, oldest first,
 
 **Runs recorded before windows were kept.** Runs from a version that didn't keep run windows show "No window kept" in Recent runs, and "Not comparable: recorded before run windows were kept" on the comparison. They have no window, so they never get figures and can't be compared. Start a new run to compare instead.
 
+## The HTTPS certificate
+
+The web container serves HTTPS on `WEB_HTTPS_HOST_PORT` (8443) with the certificate in `/etc/nginx/tls`: `tls.crt` and `tls.key`. At each start the container logs one line about it: which certificate, its SHA-256 fingerprint and its end date. Compare the fingerprint with the one the browser shows for the site; some browsers separate the bytes with spaces instead of colons:
+
+```bash
+docker compose logs web | grep 'HTTPS certificate'
+```
+
+In PowerShell, pipe to `Select-String 'HTTPS certificate'` instead. The words in brackets after the path say which: `(self-signed, made now)` on the start that made it, `(self-signed)` after that, and `(own)` for one that was put there.
+
+**The self-signed certificate.** With `WEB_TLS_SOURCE` unset, `/etc/nginx/tls` is the `web-tls` volume. On its first start the container makes a certificate there for `localhost` and `127.0.0.1`, valid for 397 days, with a P-256 key that only the container's user can read, and a `self-signed.sha256` file that records its fingerprint. It survives restarts and rebuilds, so a browser's exception for it stays valid, until the volume is deleted with `docker compose down -v`. Each start checks it, and one within 30 days of its end is replaced by a new one, which browsers warn about once again; a container that runs on past that date without a restart keeps serving the old one, so restart it. To replace it at once:
+
+```bash
+docker compose exec web sh -c 'rm -f /etc/nginx/tls/tls.crt /etc/nginx/tls/tls.key /etc/nginx/tls/self-signed.sha256'
+docker compose restart web
+```
+
+If the container isn't running, remove it and the volume instead: `docker compose rm -sf web`, then `docker volume rm <project>_web-tls`, where the project is `COMPOSE_PROJECT_NAME`, then `docker compose up -d web`.
+
+**An own certificate.** Set `WEB_TLS_SOURCE` in `.env` to a directory with `tls.crt` and `tls.key`, such as one made with mkcert as the README shows, and run `docker compose up -d web`, which recreates the container with that directory in place of the volume. The certificate should name `localhost` and `127.0.0.1`, and any other name the app is opened by. The container never changes or replaces an own certificate: it only warns in its log when one is within 30 days of its end, or past it. To renew it, write the new files over the old and run `docker compose restart web`. Going back to the self-signed one is unsetting `WEB_TLS_SOURCE` and `docker compose up -d web` again.
+
+**The session cookie.** The services mark the sign-in cookie Secure when the browser used HTTPS, which nginx tells them on port 8443 whatever the client sends. Browsers keep cookies per host, not per port, so `https://127.0.0.1:8443` and `http://127.0.0.1:8080` share one cookie, and browsers differ in how they treat a Secure cookie on plain HTTP: depending on the browser, signing in on one address changes who is signed in on the other, leaves the other looking signed out, or is ignored. Use one address per browser profile. If a sign-in does not stick, clear the site's cookies and sign in again on one address. `localhost` and `127.0.0.1` are separate hosts to a browser, so their cookies stay apart.
+
+**Troubleshooting.**
+- **The web container keeps restarting**, and its log has a line from `40-tls-certificate.sh` saying why:
+  - `is not writable`: the directory at `/etc/nginx/tls` holds no certificate and uid 101 can't write to it. This is often a `WEB_TLS_SOURCE` path that doesn't exist, which Docker creates empty and owned by root. Check the path, or put an own `tls.crt` and `tls.key` in it.
+  - `only one of tls.crt and tls.key`: the directory holds one of the two. In `WEB_TLS_SOURCE`, add the other; in the default volume, remove the volume as above.
+  - `is not a PEM certificate`: the `tls.crt` in `WEB_TLS_SOURCE` is in another format, such as DER. Convert it with `openssl x509 -inform der -in tls.der -out tls.crt`.
+  - `must be readable by user 101`: on Linux, a key made by your own user is readable by you alone. Run `sudo chown 101` on it, which keeps it private, or let uid 101 read it with `setfacl -m u:101:r`.
+  - an nginx `[emerg]` about the certificate or key: the files are not a matching PEM certificate and key.
+- **The browser warns that the certificate is not trusted:** expected for the self-signed one. Accept it once, or use a trusted one as above.
+- **The browser says the certificate is for another name:** the app was opened by a name the certificate doesn't list, such as the machine's name. Use `127.0.0.1` or `localhost`, or make an own certificate that names it.
+- **The warning comes back after every reset:** `docker compose down -v` deletes the volume, and the next start makes a new certificate. Leave out `-v`, or use an own certificate.
+- **Port 8443 is taken:** set `WEB_HTTPS_HOST_PORT` in `.env` to a free port; `init-env` warns about taken ports.
+
 ## Sign-in sessions after a PostgreSQL crash
 
 Execution keeps sign-in sessions in its database, on connections of their own that commit without waiting for the disk. Only those connections do this; PostgreSQL's own settings stay durable. If PostgreSQL itself crashes, the session changes of its last fraction of a second may be lost:

@@ -14,7 +14,7 @@ docker compose --profile full up -d --build --wait
 
 On Linux or macOS, use `./scripts/init-env.sh` and `sed -i 's/^MSE_DEMO_SEED=.*/MSE_DEMO_SEED=true/' .env`, or edit the line in `.env` by hand. The stack starts with a demo market already set up but not yet open: NOVA, ORBT, HELI, QUAD and VELO, the trader funded, and 20 bots ready: 4 market makers, 12 noise and 4 momentum bots. Opening it is the operator's step, below. Without the seed, set the same up by hand on the operator screen first: the five **Starting scenario** instruments, a trader added with cash and shares, and 20 bots from **Create bots**.
 
-The passwords for `operator` and `trader` are `DEV_OPERATOR_PASSWORD` and `DEV_TRADER_PASSWORD` in `.env`. Use two browser windows, one of them private, so both can be signed in at once: the operator in one, the trader in the other. Open <http://localhost:8080> in both.
+The passwords for `operator` and `trader` are `DEV_OPERATOR_PASSWORD` and `DEV_TRADER_PASSWORD` in `.env`. Use two browser windows, one of them private, so both can be signed in at once: the operator in one, the trader in the other. Open <https://127.0.0.1:8443> in both, the same address in each. Open it once before presenting and accept the certificate warning: the stack's own certificate is self-signed unless one was set up as the README describes, and a private window may ask again.
 
 On each user's first sign-in a short tour of their screen opens. Select **Skip tour** to go straight on; **Help** in the top bar has it again, with a page on how the exchange works.
 
@@ -113,7 +113,7 @@ Close with what was shown: matching with price-time priority, settlement in one 
 
 ## Resetting
 
-To run the demo again from the start, delete the data and start again: the demo market is set up afresh.
+To run the demo again from the start, delete the data and start again: the demo market is set up afresh. `-v` deletes the self-signed certificate too, so the browser warns again for the new one.
 
 ```bash
 docker compose --profile full down -v

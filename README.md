@@ -68,7 +68,19 @@ You need Docker with Compose v2. On Windows PowerShell:
 docker compose --profile full up -d --build --wait
 ```
 
-On Linux or macOS, run `./scripts/init-env.sh` instead of the first command. The app is then on <http://localhost:8080>.
+On Linux or macOS, run `./scripts/init-env.sh` instead of the first command. The app is then on <https://127.0.0.1:8443>, and on <http://127.0.0.1:8080> over plain HTTP, which the health check and scripts use.
+
+The first visit over HTTPS shows a certificate warning. Without a certificate of its own, the web container makes a self-signed one for `localhost` and `127.0.0.1` on its first start and keeps it in the `web-tls` volume, so it stays the same across restarts and the browser doesn't warn about a new one each time, until that volume is deleted. For a certificate the browser trusts, make one with [mkcert](https://github.com/FiloSottile/mkcert) and point `WEB_TLS_SOURCE` in `.env` at its directory:
+
+```bash
+mkcert -install
+mkdir certs
+mkcert -cert-file certs/tls.crt -key-file certs/tls.key localhost 127.0.0.1
+```
+
+The same commands work in PowerShell. Then set `WEB_TLS_SOURCE=./certs` in `.env` and start the stack as above; on a running stack, `docker compose up -d web` recreates just the web container. The `certs/` directory is ignored by Git. On Linux the key must be readable by the container's user, uid 101, while staying private: `sudo chown 101 certs/tls.key` keeps its mode 600, or `setfacl -m u:101:r certs/tls.key` lets uid 101 read it too. [docs/runbook.md](docs/runbook.md#the-https-certificate) covers replacing and renewing the certificate.
+
+Use one of the two addresses per browser profile. Browsers keep cookies per host, not per port, so both addresses share one sign-in cookie, and browsers differ in how they treat a Secure cookie on plain HTTP: depending on the browser, signing in on one address changes who is signed in on the other, leaves the other looking signed out, or is ignored. If a sign-in does not stick, clear the site's cookies and sign in again on one address.
 
 `init-env` creates a local `.env` with random secrets. Its `DEV_OPERATOR_PASSWORD` is the password of the `operator` login, created at startup. `DEV_TRADER_PASSWORD` is the password the demo seed, when it is turned on, gives the `trader` it adds, so it follows a trader password's rules (12 to 64 characters, not the username); traders are added by the operator during setup, like everything else a simulation needs. A signed-in trader changes their own password from their name in the top bar; there is no reset, so a forgotten password stays forgotten. The `operator` also trades: it signs in to the operator screen, can give itself a trader account in setup like any trader, and moves between the two with the Trading / Operating switch in the top bar. Its password stays the one in `.env`, so it has no account page.
 
@@ -78,9 +90,19 @@ To have a demo market prepared instead, set `MSE_DEMO_SEED=true` in `.env` befor
 
 [docs/demo.md](docs/demo.md) is a five-minute scripted walk through it: bots, orders, fills, a halt, and analytics failing without stopping trading.
 
-`init-env` also warns when a host port in `.env` is already taken on this machine; change that port in `.env` before starting.
+`init-env` also warns when a host port is already taken on this machine; change that port in `.env` before starting. The ports, all bound to 127.0.0.1:
 
-To run a second stack beside the first, from another checkout, give its `.env` its own `COMPOSE_PROJECT_NAME`, its own host ports and its own `MSE_SESSION_COOKIE`, such as `MSE_TEST_SESSION`. Browsers share cookies between the ports of one host, so two stacks on `localhost` with the same cookie name sign each other out: a sign-in to one ends the session in the other, whose reads then answer 401 and whose commands answer 403.
+| Setting | Default | Serves |
+| --- | --- | --- |
+| `WEB_HTTPS_HOST_PORT` | 8443 | The app over HTTPS |
+| `WEB_HOST_PORT` | 8080 | The app over HTTP |
+| `POSTGRES_HOST_PORT` | 15432 | PostgreSQL |
+| `KAFKA_HOST_PORT` | 19092 | Kafka |
+| `FLINK_UI_HOST_PORT` | 18081 | Flink's web UI (full profile) |
+| `PROMETHEUS_HOST_PORT` | 19090 | Prometheus (observability profile) |
+| `GRAFANA_HOST_PORT` | 13000 | Grafana (observability profile) |
+
+To run a second stack beside the first, from another checkout, give its `.env` its own `COMPOSE_PROJECT_NAME`, its own host ports and its own `MSE_SESSION_COOKIE`, such as `MSE_TEST_SESSION`. Browsers share cookies between the ports of one host, so two stacks on one host with the same cookie name sign each other out: a sign-in to one ends the session in the other, whose reads then answer 401 and whose commands answer 403.
 
 | Command | Starts |
 | --- | --- |
@@ -121,7 +143,7 @@ git checkout v0.3.0
 MSE_VERSION=v0.3.0 docker compose -f compose.yaml -f compose.release.yaml --profile full up -d --no-build --wait
 ```
 
-In PowerShell, set the version first with `$env:MSE_VERSION = 'v0.3.0'`. The images are `ghcr.io/princz-mia/mini-stock-exchange/<image>:<version>` for `execution-service`, `market-data-service`, `web`, `simulator` and `analytics-job`.
+In PowerShell, set the version first with `$env:MSE_VERSION = 'v0.3.0'`. v0.3.0 and earlier serve the app over plain HTTP only, on port 8080. The images are `ghcr.io/princz-mia/mini-stock-exchange/<image>:<version>` for `execution-service`, `market-data-service`, `web`, `simulator` and `analytics-job`.
 
 ## Develop
 
@@ -163,7 +185,7 @@ Sends the same seeded 12,000 orders and cancels, one at a time, through the real
 uv run --project simulator python -m mse_simulator.loadtest   # about 25 minutes
 ```
 
-It starts its own throwaway Compose project (`mse-load`, on port 38080) with five instruments and 10,000 bots, runs them at 100 trading commands a second, and measures 10 minutes after a 2-minute warm-up. A trader places and cancels once a second through the proxy for client latency. Afterwards it restarts Execution, whose startup reconciliation refuses to start on any accounting mismatch, and checks that every trade reached Market Data and the candles reconcile. The report goes to `runtime/load-test/`, and the exit code is 0 only when every budget is met: p95 within 150 ms and p99 within 500 ms from admission to committed result, no sustained queue growth, under 0.1% unexpected failures, and publication and the feeds kept up. That last one means neither the outbox's unpublished events nor any Market Data feed's lag grew between the start and the end of the window by more than two seconds of the rate (at least 200), and every feed stayed live. The load test's stack raises Execution's publication backlog limit to 500,000 events or 1 GiB, so a backlog shows as growth rather than as refused orders; each report states the limits Execution ran with. `--help` lists the options for shorter or smaller runs. The 10,000 bots are the scenario measured, not a limit: the exchange has no limit on the number of bots, in the market or in one run, and `--bots` sets the number. Measured results are in [docs/benchmarks.md](docs/benchmarks.md).
+It starts its own throwaway Compose project (`mse-load`, on ports 38080 and 38443) with five instruments and 10,000 bots, runs them at 100 trading commands a second, and measures 10 minutes after a 2-minute warm-up. A trader places and cancels once a second through the proxy for client latency. Afterwards it restarts Execution, whose startup reconciliation refuses to start on any accounting mismatch, and checks that every trade reached Market Data and the candles reconcile. The report goes to `runtime/load-test/`, and the exit code is 0 only when every budget is met: p95 within 150 ms and p99 within 500 ms from admission to committed result, no sustained queue growth, under 0.1% unexpected failures, and publication and the feeds kept up. That last one means neither the outbox's unpublished events nor any Market Data feed's lag grew between the start and the end of the window by more than two seconds of the rate (at least 200), and every feed stayed live. The load test's stack raises Execution's publication backlog limit to 500,000 events or 1 GiB, so a backlog shows as growth rather than as refused orders; each report states the limits Execution ran with. `--help` lists the options for shorter or smaller runs. The 10,000 bots are the scenario measured, not a limit: the exchange has no limit on the number of bots, in the market or in one run, and `--bots` sets the number. Measured results are in [docs/benchmarks.md](docs/benchmarks.md).
 
 Two more modes look for the highest rate that meets those budgets. Each stops at the first rate that misses one, and the first rate on a fresh stack warms up for 2 minutes:
 
@@ -180,7 +202,7 @@ The steady and ramp reports also name the simulator they measured, from the mani
 uv run --project simulator python -m mse_simulator.loadtest.experiment   # about 45 minutes
 ```
 
-A small, repeatable experiment on the share of market makers at a fixed total rate, labelled simulation-model evidence: what this exchange's own bots do with each other, not how a real market would behave. It starts its own throwaway Compose project (`mse-experiment`, on port 38090), tags the bots the shares need on five instruments, and runs one bot run per share and seed in turn: by default 40 bots at 20 commands a second, market-maker shares of 10%, 30% and 50%, seeds 1 and 2, each run stopped 5 minutes after its bots begin trading. The bots that are not market makers are three noise bots to one momentum bot. The runs share the bots' accounts and the books, so each starts where the ones before it left off; the share order turns with each seed, and the report keeps the order. `--help` lists the options; `--keep-stack` leaves the stack up so the runs can be compared on the operator screen.
+A small, repeatable experiment on the share of market makers at a fixed total rate, labelled simulation-model evidence: what this exchange's own bots do with each other, not how a real market would behave. It starts its own throwaway Compose project (`mse-experiment`, on ports 38090 and 38453), tags the bots the shares need on five instruments, and runs one bot run per share and seed in turn: by default 40 bots at 20 commands a second, market-maker shares of 10%, 30% and 50%, seeds 1 and 2, each run stopped 5 minutes after its bots begin trading. The bots that are not market makers are three noise bots to one momentum bot. The runs share the bots' accounts and the books, so each starts where the ones before it left off; the share order turns with each seed, and the report keeps the order. `--help` lists the options; `--keep-stack` leaves the stack up so the runs can be compared on the operator screen.
 
 It writes `experiment-<time>.md` to `runtime/experiment/`: each run's achieved rate, trades and volume, Market Data's average spread and volatility over its window, each strategy's fill and estimated P&L (in all and per bot), the runs grouped by share, the simulator each ran on and the environment. Its exit code is 0 when every run ran, stopped and had its figures worked out. The first report is in [docs/experiments.md](docs/experiments.md).
 

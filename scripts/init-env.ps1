@@ -2,11 +2,21 @@
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root '.env'
 function Test-Ports {
-    # Warns about host ports something else already uses, which would stop the stack from starting.
+    # Warns about host ports something else already uses, which would stop the stack from starting. A port .env
+    # doesn't set, such as one added after it was made, is checked at its default, which Compose then uses.
     $listening = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { $_.Port }
+    $set = @{}
     foreach ($line in Get-Content $target) {
-        if ($line -match '^([A-Z_]+_HOST_PORT)=([0-9]+)$' -and $listening -contains [int]$Matches[2]) {
-            Write-Output "Port $($Matches[2]) ($($Matches[1])) is already in use. Unless this stack is running, set $($Matches[1]) in .env to a free port."
+        if ($line -match '^([A-Z_]+_HOST_PORT)=([0-9]+)$') { $set[$Matches[1]] = [int]$Matches[2] }
+    }
+    foreach ($line in Get-Content (Join-Path $root '.env.example')) {
+        if ($line -match '^([A-Z_]+_HOST_PORT)=([0-9]+)$') {
+            $name = $Matches[1]
+            $port = [int]$Matches[2]
+            if ($set.ContainsKey($name)) { $port = $set[$name] }
+            if ($listening -contains $port) {
+                Write-Output "Port $port ($name) is already in use. Unless this stack is running, set $name in .env to a free port."
+            }
         }
     }
 }

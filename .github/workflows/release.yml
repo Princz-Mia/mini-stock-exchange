@@ -105,6 +105,15 @@ jobs:
           for service in execution-service market-data-service web flink-jobmanager flink-taskmanager simulator; do
             grep -E "^$service $REGISTRY/[a-z-]+:$MSE_VERSION$" images.txt || { echo "$service is not on $MSE_VERSION"; exit 1; }
           done
+      - name: The web app answers over HTTPS
+        run: |
+          # The certificate the web image made on its first start, trusted for this check, so curl also checks it names
+          # both local addresses.
+          docker compose -f compose.yaml -f compose.release.yaml --profile full cp web:/etc/nginx/tls/tls.crt web-tls.crt
+          docker compose -f compose.yaml -f compose.release.yaml --profile full logs --no-log-prefix web | grep 'HTTPS certificate'
+          for host in localhost 127.0.0.1; do
+            curl -fsS --cacert web-tls.crt "https://$host:8443/healthz"
+          done
       - name: The seeded market waits in setup, and the operator opens it
         run: |
           docker compose -f compose.yaml -f compose.release.yaml --profile full logs --no-log-prefix demo-seed
