@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import random
 import threading
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -826,6 +827,111 @@ def test_a_command_with_no_idle_bot_waits_in_the_pacer(tmp_path) -> None:
 
             assert runner.spend(pacer) == 0
             assert pacer.take(), "the command was kept for the next round"
+
+    asyncio.run(scenario())
+
+
+class HeldSteps:
+    """Holds each bot's step at its reads until the test lets it finish."""
+
+    def __init__(self) -> None:
+        self.held: dict[UUID, asyncio.Future[None]] = {}
+
+    async def observe(self, client, _now):
+        assert client.account_id not in self.held, "a bot has two steps in flight"
+        self.held[client.account_id] = asyncio.get_running_loop().create_future()
+        await self.held[client.account_id]
+        return Holdings(cash=0, shares={}), []
+
+    async def finish(self, runner: Runner, account: UUID) -> None:
+        self.held.pop(account).set_result(None)
+        while runner._bots[account].busy:
+            await asyncio.sleep(0)
+
+
+def started_by(runner: Runner, steps: HeldSteps, before: set[UUID]) -> UUID | None:
+    """The bot whose step the last tick started, if any."""
+    started = set(steps.held) - before
+    assert len(started) <= 1
+    return next(iter(started), None)
+
+
+def test_bots_take_turns_in_the_order_their_steps_end_whatever_the_interleaving(tmp_path) -> None:
+    """Seeded interleavings of ticks, finished steps and refused tokens, against a plain queue: a
+    tick starts the bot that has waited longest, a finished step goes to the back, a bot with no
+    strategy never steps again, and no tick finds a bot when every one is busy."""
+    accounts = write_tokens(tmp_path / "tokens", 12)
+    exchange = Exchange()
+    exchange.run = run_body(accounts, ["NOISE"] * len(accounts))
+    seeded = random.Random(20261129)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange.handle)) as http:
+            runner = Runner(settings(tmp_path / "tokens"), http)
+            runner.start_run(assigned(exchange.run))
+            await runner.load_bots()
+            steps = HeldSteps()
+            runner._observe = steps.observe
+            for bot in runner._bots.values():
+                bot.strategy = Waits()
+            line = [bot.client.account_id for bot in runner._bots.values()]
+            for _ in range(2_000):
+                action = seeded.random()
+                if action < 0.5:
+                    before = set(steps.held)
+                    ticked = runner.tick()
+                    await asyncio.sleep(0)
+                    expected = line.pop(0) if line else None
+                    assert ticked is (expected is not None)
+                    assert started_by(runner, steps, before) == expected
+                elif action < 0.97 and steps.held:
+                    account = seeded.choice(sorted(steps.held))
+                    await steps.finish(runner, account)
+                    if runner._bots[account].strategy is not None:
+                        line.append(account)
+                else:
+                    account = seeded.choice(sorted(runner._bots))
+                    runner._bots[account].strategy = None
+                    if account in line:
+                        line.remove(account)
+            for account in list(steps.held):
+                await steps.finish(runner, account)
+
+    asyncio.run(scenario())
+
+
+def test_no_bot_of_an_earlier_run_takes_a_turn_in_the_next(tmp_path) -> None:
+    """One bot of the earlier run still waits for its turn and one ends its step late: neither
+    steps in the next run."""
+    first_accounts = write_tokens(tmp_path / "first", 2)
+    second_accounts = write_tokens(tmp_path / "second", 1)
+    exchange = Exchange()
+    first = run_body(first_accounts, ["NOISE", "NOISE"])
+    second = run_body(second_accounts, ["NOISE"])
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(exchange.handle)) as http:
+            steps = HeldSteps()
+            runner = Runner(settings(tmp_path / "first"), http)
+            runner._observe = steps.observe
+            runner.start_run(assigned(first))
+            await runner.load_bots()
+            assert runner.tick()
+            await asyncio.sleep(0)
+            (old,) = steps.held
+            old_bot = runner._bots[old]
+            runner._settings = settings(tmp_path / "second")
+            runner.start_run(assigned(second))
+            await runner.load_bots()
+            steps.held.pop(old).set_result(None)
+            while old_bot.busy:
+                await asyncio.sleep(0)
+            assert runner.tick()
+            await asyncio.sleep(0)
+            assert set(steps.held) == set(second_accounts)
+            assert not runner.tick(), "the earlier run's bot took a turn in this one"
+            for account in list(steps.held):
+                await steps.finish(runner, account)
 
     asyncio.run(scenario())
 

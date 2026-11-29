@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -138,8 +139,10 @@ class Runner:
         )
         self._run: Assignment | None = None
         self._bots: dict[UUID, Bot] = {}
-        self._order: list[UUID] = []
-        self._next = 0
+        # The bots with a strategy and no step in flight, in turn order: a bot goes to the back when
+        # its step ends. A scan for an idle bot would go through every busy one, each time a step
+        # starts, and a run of thousands of bots spent the worker's processor on it.
+        self._idle: deque[Bot] = deque()
         self._market: MarketView = UNSEEN
         self._signal = self._new_signal()
         self._values = self._new_values(0)
@@ -245,8 +248,7 @@ class Runner:
         """Takes up a run with no bots yet: they are loaded once its lease is held."""
         self._run = run
         self._bots.clear()
-        self._order.clear()
-        self._next = 0
+        self._idle.clear()
         self._stopping = run.desired_state == STOPPED
         self._lost = False
         self._closed = False
@@ -294,7 +296,8 @@ class Runner:
                     if strategy is None:
                         unknown += 1
                     self._bots[account] = Bot(client, strategy)
-                    self._order.append(account)
+                    if strategy is not None:
+                        self._idle.append(self._bots[account])
                 # A bot without a token file is loaded too: there is nothing more to do for it.
                 self._progress = Progress(LOADING, start + len(batch), len(assigned))
         self._progress = Progress(TRADING, len(assigned), len(assigned))
@@ -327,12 +330,11 @@ class Runner:
             self._values.observe(view)
 
     def tick(self) -> bool:
-        """Starts one step for the next idle bot with a strategy, round robin. False if there is
-        none."""
-        for _ in range(len(self._order)):
-            account = self._order[self._next % len(self._order)]
-            self._next += 1
-            bot = self._bots[account]
+        """Starts one step for the bot that has waited longest since its last one. False if no bot
+        with a strategy is idle."""
+        while self._idle:
+            bot = self._idle.popleft()
+            # Left out for good once its strategy is gone; a busy bot comes back when its step ends.
             if bot.strategy is not None and not bot.busy:
                 bot.busy = True
                 task = asyncio.create_task(self._step(bot, bot.strategy))
@@ -387,6 +389,9 @@ class Runner:
             self.activity.errors += 1
         finally:
             bot.busy = False
+            # Not into a later run's turns: only a bot of the run being traded goes back in line.
+            if bot.strategy is not None and self._bots.get(bot.client.account_id) is bot:
+                self._idle.append(bot)
 
     async def _place(self, bot: Bot, intent: Place) -> None:
         answer = await bot.client.place(
