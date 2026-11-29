@@ -22,7 +22,7 @@ Everything runs locally under Docker Compose; there are no external systems.
 
 ```mermaid
 flowchart TD
-  B["Browser"] --> P["nginx proxy<br/>static app, routing"]
+  B["Browser"] -->|"HTTPS :8443, HTTP :8080"| P["nginx proxy<br/>TLS, static app, routing"]
   P -->|"/auth /me /market /orders /portfolio<br/>/commands /account-events /admin"| E["execution-service<br/>Java 25, Spring Boot"]
   P -->|"/instruments /market-events"| M["market-data-service<br/>Java 25, Spring Boot"]
   SIM["simulator<br/>Python"] --> E
@@ -41,12 +41,22 @@ flowchart TD
 | **execution-service** | Identity, accounts, instruments, market state, orders, matching, risk, settlement, the ledger, bot configuration, bot runs and their figures; private REST and the private stream | Serve public market history |
 | **market-data-service** | Rebuildable public projections: instruments, snapshots, the tape, candles; public REST and the public stream | Touch money, or write anything Execution reads |
 | **Flink job** | One-minute candles (OHLCV and VWAP) from the trade stream | Read either database |
-| **nginx** | One origin for the app, the APIs and both streams; security headers | Business logic; forwarding `/internal` |
+| **nginx** | One origin for the app, the APIs and both streams, over HTTPS and HTTP; TLS termination; security headers | Business logic; forwarding `/internal` |
 | **simulator** | Bots that follow an operator's bot run | Anything a client couldn't do |
 
 **Each service has its own database, owner role, runtime role and migrations.** Neither can read the other's: the gate checks that the cross-service access is denied. They meet only through Kafka and HTTP.
 
 Kafka sits after the commit, so trading keeps working if Kafka or Flink is down. Public data then goes stale, and says so.
+
+### The proxy and HTTPS
+
+nginx ends TLS: the browser speaks HTTPS, with HTTP/2, to port 8443, and nginx speaks plain HTTP to the services on the Compose network, which is not published. Both ports are bound to 127.0.0.1 only. Port 8080 serves the same app over plain HTTP for the health check, the scripts and the tools on this machine; both servers include one shared file of routes and headers, so they cannot differ. Only TLS 1.2 and 1.3 are accepted, with forward-secret, authenticated ciphers.
+
+The certificate is an own one mounted at `/etc/nginx/tls` (`WEB_TLS_SOURCE`), or else a self-signed one for `localhost` and `127.0.0.1` that the container makes on its first start and keeps in a volume. The container logs which one it serves, with its SHA-256 fingerprint.
+
+The services mark the session cookie Secure when nginx tells them, in `X-Forwarded-Proto`, that the client used HTTPS. On port 8443 nginx always says https, whatever the client sent. On port 8080 it passes on a TLS terminator's header, if one is put in front, and otherwise says http.
+
+There is no `Strict-Transport-Security` header, and nginx drops the one Execution's security filter would add. Browsers ignore HSTS on an IP address such as `127.0.0.1`, and over a certificate they don't trust, such as the self-signed one, so there it would do nothing. With a trusted certificate opened as `localhost` it would take effect, and browsers keep HSTS per host name, not per port: every port of `localhost` would then be refused over plain HTTP, port 8080 and other local tools included. HSTS belongs on a deployment with a public name.
 
 ## Components of Execution
 
@@ -296,13 +306,14 @@ The main decisions, each with its consequences and the condition for revisiting 
 - **Analytics as a separate Flink job** that reads Kafka only, never a database, so its failure can't touch trading.
 - **Whole cents in a `long`** for every amount, with overflow checked.
 - **Server-side sessions for people and hashed bearer tokens for bots.** The private stream carries only account versions and is tied to the session. Session writes commit asynchronously; revisit if a lost sign-out ever matters more than a commit per request.
+- **TLS ends at nginx,** with a self-signed certificate for `localhost` and `127.0.0.1` unless an own one is mounted, and no HSTS; plain HTTP stays on a second port for the health check and the scripts. Revisit when the app runs under a public name with a trusted certificate.
 - **An operator who may also trade,** with one login holding both roles. In a simulation it can halt, resume and edit the setup of the market it trades in, and it sees every account's allocation and every run's figures. This is accepted for a teaching simulation; revisit if the exchange ever has traders who compete for real.
 
 ## Requirements and where they are met
 
 | | Capability | Where |
 | --- | --- | --- |
-| F01 | Access | Session login with CSRF and bcrypt; trader and operator roles, which one user may both hold, with one session for both; trader logins added by the operator during SETUP, their passwords stored only as bcrypt hashes, and changed by the trader with the current one, which signs out their other sessions; accounts taken from the credential, never the request; scoped, revocable bot tokens; a failed sign-in limit |
+| F01 | Access | HTTPS, with a Secure session cookie; session login with CSRF and bcrypt; trader and operator roles, which one user may both hold, with one session for both; trader logins added by the operator during SETUP, their passwords stored only as bcrypt hashes, and changed by the trader with the current one, which signs out their other sessions; accounts taken from the credential, never the request; scoped, revocable bot tokens; a failed sign-in limit |
 | F02 | Orders | Limit GTC and protected market IOC; committed rejections with reasons; idempotency keys; command lookup |
 | F03 | Matching | Price then acceptance sequence; the resting order's price; partial fills; self-trade prevention (`domain/OrderBook`) |
 | F04 | Accounting | Reservations, executions, transfers and releases as balanced ledger batches in one transaction; no negative balances, enforced by checks and reconciled at startup |

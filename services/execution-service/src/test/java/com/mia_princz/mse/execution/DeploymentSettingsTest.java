@@ -29,6 +29,33 @@ class DeploymentSettingsTest {
 
 	private static final Pattern LOCATION = Pattern.compile("location\\s+(=|~\\*|~|\\^~)?\\s*(\\S+)\\s*\\{([^}]*)}");
 
+	private static final Pattern SERVER = Pattern.compile("(?m)^server\\s*\\{([^}]*)}");
+
+	@Test
+	void httpAndHttpsServeTheSameRoutesAndHeaders() throws IOException {
+		String servers = withoutComments("web/nginx.conf");
+		List<String> blocks = SERVER.matcher(servers).results().map((match) -> match.group(1)).toList();
+
+		assertThat(blocks).hasSize(2).allSatisfy((block) -> assertThat(block).contains("include /etc/nginx/app.conf;"));
+		assertThat(blocks.get(0)).contains("listen 8080;");
+		assertThat(blocks.get(1)).contains("listen 8443 ssl;", "http2 on;", "ssl_protocols TLSv1.2 TLSv1.3;");
+		// Routes and headers live only in the shared file, so the two servers cannot drift apart.
+		assertThat(servers).doesNotContain("location", "add_header");
+		assertThat(Files.readAllLines(ROOT.resolve("web/Dockerfile")))
+			.contains("COPY nginx-app.conf /etc/nginx/app.conf");
+	}
+
+	@Test
+	void everyRouteKeepsTheSecurityHeadersAndNoneSendsHsts() throws IOException {
+		// A location with an add_header of its own would lose every header set outside it.
+		assertThat(proxy().locations())
+			.allSatisfy((location) -> assertThat(location.directives()).as(location.pattern())
+				.doesNotContainKey("add_header"));
+		// This service's security filter sends HSTS on every request it sees as HTTPS.
+		assertThat(withoutComments("web/nginx-app.conf")).contains("proxy_hide_header Strict-Transport-Security;")
+			.doesNotContainIgnoringCase("add_header Strict-Transport-Security");
+	}
+
 	@Test
 	void theProxyWaitsLongerForOperatorCommandsThanTheCloseDoes() throws IOException {
 		Duration close = Duration.parse("PT" + applicationProperties().getProperty("mse.market.close-timeout"));
@@ -104,7 +131,7 @@ class DeploymentSettingsTest {
 	}
 
 	private static Proxy proxy() throws IOException {
-		String config = Files.readString(ROOT.resolve("web/nginx.conf")).replaceAll("(?m)#.*$", "");
+		String config = withoutComments("web/nginx-app.conf");
 		List<Location> locations = new ArrayList<>();
 		Matcher matcher = LOCATION.matcher(config);
 		while (matcher.find()) {
@@ -118,6 +145,10 @@ class DeploymentSettingsTest {
 			locations.add(new Location(matcher.group(1) == null ? "" : matcher.group(1), matcher.group(2), directives));
 		}
 		return new Proxy(locations);
+	}
+
+	private static String withoutComments(String file) throws IOException {
+		return Files.readString(ROOT.resolve(file)).replaceAll("(?m)#.*$", "");
 	}
 
 	private record Location(String modifier, String pattern, Map<String, String> directives) {

@@ -13,6 +13,7 @@ env_file="$run_dir/gate.env"
 summary="$run_dir/summary.txt"
 : > "$summary"
 web_port=18080
+web_https_port=18443
 kafka_port=29092
 
 secret() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
@@ -43,6 +44,7 @@ MSE_EXPORT_TOKEN=$(secret)
 MSE_SIMULATOR_TOKEN=$(secret)
 MSE_SIMULATOR_REVISION=$revision
 WEB_HOST_PORT=$web_port
+WEB_HTTPS_HOST_PORT=$web_https_port
 POSTGRES_HOST_PORT=25432
 KAFKA_HOST_PORT=$kafka_port
 FLINK_UI_HOST_PORT=28081
@@ -928,16 +930,41 @@ security_scan() {
 }
 
 security_surface() {
-  # What a browser and the network see: security headers on every kind of response, the session cookie Secure
-  # exactly when the client used HTTPS, and nothing published beyond localhost.
-  local base="http://localhost:$web_port" jar="$run_dir/surface-cookies.txt" path headers token cookie ports
-  for path in / /api/v1/instruments /api/v1/nowhere; do
-    headers=$(curl -s -m 10 -o /dev/null -D - "$base$path" | tr -d '\r' | tr 'A-Z' 'a-z')
-    assert_match "$path content security policy" "^content-security-policy: default-src 'self';.*frame-ancestors 'none'" "$headers" &&
-      assert_equal "$path nosniff, once" 1 "$(printf '%s\n' "$headers" | grep -c '^x-content-type-options: nosniff$')" &&
-      assert_equal "$path never framed, once" 1 "$(printf '%s\n' "$headers" | grep -c '^x-frame-options: deny$')" &&
-      assert_match "$path referrer policy" '^referrer-policy: no-referrer$' "$headers" || return 1
-    printf '%s\n' "$headers" | grep -q '^server: nginx/' && { fail "$path names the nginx version"; return 1; }
+  # What a browser and the network see: HTTPS with a certificate for this machine's names and nothing older than
+  # TLS 1.2, security headers on every kind of response over either scheme, the session cookie Secure exactly when
+  # the client used HTTPS, and nothing published beyond localhost.
+  local base="http://localhost:$web_port" secure="https://localhost:$web_https_port" jar="$run_dir/surface-cookies.txt"
+  local ca=runtime/compat-gate/web-tls.crt path headers token cookie ports url version handshake session answer
+  # The certificate the web container made on its first start, trusted here as a browser trusts it once accepted, so
+  # each request checks it names the host asked for. A path relative to the repository: Docker gets it unconverted,
+  # which on Windows means as typed.
+  rm -f "$ca"
+  compose cp web:/etc/nginx/tls/tls.crt "$ca" >> "$log" 2>&1 || { fail 'no certificate in the web container'; return 1; }
+  for url in "https://localhost:$web_https_port" "https://127.0.0.1:$web_https_port"; do
+    assert_equal "$url/healthz, certificate verified" 200 \
+      "$(curl -s -m 10 --cacert "$ca" -o /dev/null -w '%{http_code}' "$url/healthz")" || return 1
+  done
+  # Asked by a client that offers each protocol, so a refusal is the server's.
+  for version in tls1_3 tls1_2 tls1_1 tls1; do
+    handshake=$(compose exec -T web sh -c \
+      "openssl s_client -connect localhost:8443 -$version -cipher DEFAULT@SECLEVEL=0 < /dev/null 2>&1" |
+      tr -d '\r' | grep -E 'Cipher is|alert')
+    case $version in
+      tls1_3 | tls1_2) assert_match "$version accepted" 'Cipher is [A-Z0-9]' "$handshake" ;;
+      *) assert_match "$version refused" 'alert protocol version' "$handshake" ;;
+    esac || return 1
+  done
+  for url in "$base" "$secure"; do
+    # The app, each service and the proxy's own 404. Execution sends HSTS over HTTPS, which the proxy drops.
+    for path in / /api/v1/instruments /api/v1/auth/csrf /api/v1/nowhere; do
+      headers=$(curl -s -m 10 --cacert "$ca" -o /dev/null -D - "$url$path" | tr -d '\r' | tr 'A-Z' 'a-z')
+      assert_match "$url$path content security policy" "^content-security-policy: default-src 'self';.*frame-ancestors 'none'" "$headers" &&
+        assert_equal "$url$path nosniff, once" 1 "$(printf '%s\n' "$headers" | grep -c '^x-content-type-options: nosniff$')" &&
+        assert_equal "$url$path never framed, once" 1 "$(printf '%s\n' "$headers" | grep -c '^x-frame-options: deny$')" &&
+        assert_match "$url$path referrer policy" '^referrer-policy: no-referrer$' "$headers" || return 1
+      printf '%s\n' "$headers" | grep -q '^server: nginx/' && { fail "$url$path names the nginx version"; return 1; }
+      printf '%s\n' "$headers" | grep -q '^strict-transport-security:' && { fail "$url$path sends HSTS"; return 1; }
+    done
   done
   # The CSRF token belongs to the session, so it is fetched as a plain-HTTP client would; logging in rotates the
   # session, and the new cookie shows the attributes.
@@ -953,9 +980,30 @@ security_surface() {
     -d "{\"username\":\"trader\",\"password\":\"$trader_password\"}" "$base/api/v1/auth/login" | tr -d '\r' |
     grep -i '^set-cookie: SESSION=')
   printf '%s' "$cookie" | grep -q 'Secure' && { fail "session cookie over plain HTTP is Secure: ${cookie#*;}"; return 1; }
+  # Signed in over HTTPS itself, with no forwarded header, the cookie is Secure and works for the API.
+  rm -f "$jar"
+  token=$(curl -s --cacert "$ca" -b "$jar" -c "$jar" "$secure/api/v1/auth/csrf" | sed -E 's/.*"token":"([^"]+)".*/\1/')
+  cookie=$(curl -s --cacert "$ca" -o /dev/null -D - -b "$jar" -c "$jar" -H "X-CSRF-TOKEN: $token" \
+    -H 'Content-Type: application/json' -d "{\"username\":\"trader\",\"password\":\"$trader_password\"}" \
+    "$secure/api/v1/auth/login" | tr -d '\r' | grep -i '^set-cookie: SESSION=')
+  assert_match 'session cookie over HTTPS' '; Secure; HttpOnly; SameSite=Lax' "${cookie#*;}" &&
+    assert_match 'the API over HTTPS with that cookie' '"username":"trader"' \
+      "$(curl -s -m 10 --cacert "$ca" -b "$jar" "$secure/api/v1/me")" || return 1
+  # Both event streams' routes over HTTP/2, asked from the web container, whose curl speaks HTTP/2 where Windows' own
+  # does not, so both gate scripts check the same way. No market exists yet and the trader has no account until
+  # funded, so each stream can only say so here; the account stream step checks the frames.
+  session=$(printf '%s' "$cookie" | sed -E 's/^[^:]*: *(SESSION=[^;]*).*/\1/')
+  answer=$(compose exec -T web curl -s -m 10 --http2 --cacert /etc/nginx/tls/tls.crt -H "Cookie: $session" \
+    -w '\nHTTP/%{http_version} %{http_code}' https://localhost:8443/api/v1/account-events 2>&1 | tr -d '\r')
+  assert_match 'account stream over HTTP/2, no account yet' '"code":"NO_TRADING_ACCOUNT"' "$answer" &&
+    assert_match 'account stream answers over HTTP/2' '^HTTP/2 403$' "$answer" || return 1
+  answer=$(compose exec -T web curl -s -m 10 --http2 --cacert /etc/nginx/tls/tls.crt -w '\nHTTP/%{http_version} %{http_code}' \
+    'https://localhost:8443/api/v1/market-events?instrumentId=00000000-0000-0000-0000-000000000001' 2>&1 | tr -d '\r')
+  assert_match 'market stream over HTTP/2, no market yet' '"code":"INSTRUMENT_NOT_FOUND"' "$answer" &&
+    assert_match 'market stream answers over HTTP/2' '^HTTP/2 404$' "$answer" || return 1
   # Failed sign-ins are limited per username: five guesses for a name that doesn't exist, then the sixth waits. The
   # address's own budget is used too, and refills within a minute.
-  local guess answer
+  local guess
   for guess in 1 2 3 4 5 6; do
     rm -f "$jar"
     token=$(curl -s -b "$jar" -c "$jar" "$base/api/v1/auth/csrf" | sed -E 's/.*"token":"([^"]+)".*/\1/')
@@ -1017,7 +1065,9 @@ restore_rehearsal() {
 account_stream() {
   # Through the proxy, as a browser would: the trader's stream opens with a frame, and an order placed and cancelled
   # far below the market is heard at its own command sequence. Proves the route and that nothing buffers the frames.
+  # Then both streams over HTTPS and HTTP/2.
   local trader="$run_dir/stream-trader.txt" out="$run_dir/account-stream.txt" placed order sequence reader
+  local session name path stream
   api_login "$trader" trader "$trader_password" || return 1
   curl -s -N -m 6 -b "$trader" -H 'Accept: text/event-stream' "$api/account-events" > "$out" 2>/dev/null &
   reader=$!
@@ -1031,7 +1081,20 @@ account_stream() {
   wait "$reader"
   note "stream => $(tr '\r\n' '  ' < "$out")"
   assert_match 'a frame on connecting' 'event:account' "$(cat "$out")" &&
-    assert_match "a frame at the order's sequence $sequence" "\"accountVersion\":\"$sequence\"" "$(cat "$out")"
+    assert_match "a frame at the order's sequence $sequence" "\"accountVersion\":\"$sequence\"" "$(cat "$out")" ||
+    return 1
+  # From the web container, whose curl speaks HTTP/2 where Windows' own does not. Each stream's first frame comes
+  # within the three seconds, long before a heartbeat, so nothing on the way holds frames back.
+  session=$(awk '$6 == "SESSION" { print "SESSION=" $7 }' "$trader")
+  for name in account market; do
+    path="/api/v1/$name-events"
+    [ "$name" = market ] && path="$path?instrumentId=$(nova)"
+    stream=$(compose exec -T web curl -s -N -m 3 --http2 --cacert /etc/nginx/tls/tls.crt -D - -H "Cookie: $session" \
+      -H 'Accept: text/event-stream' "https://localhost:8443$path" 2>&1 | tr -d '\r')
+    assert_match "$name stream over HTTP/2" '^HTTP/2 200' "$stream" &&
+      assert_match "$name stream is an event stream" '^content-type: text/event-stream' "$stream" &&
+      assert_match "$name stream's first frame over HTTP/2" "event:$name" "$stream" || return 1
+  done
 }
 
 kafka_outage() {
@@ -1093,7 +1156,7 @@ step 'Toolchain versions' toolchain &&
   step 'Database isolation: cross-service access denied' isolation &&
   step 'Proxy: routes by path to the owning service' proxy_routes &&
   step 'Login: session and CSRF through the proxy' login_flow &&
-  step 'Security: headers, the Secure cookie, ports on localhost only' security_surface &&
+  step 'Security: HTTPS, headers, the Secure cookie, localhost ports' security_surface &&
   step 'Independence: each service survives the other stopping' independence &&
   step 'Browser: trading, halt, resume, bot runs and every screen' browser_flow &&
   step 'Bot tokens: owner-only files, and the simulator control token' bot_tokens &&

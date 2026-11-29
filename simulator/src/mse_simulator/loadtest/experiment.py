@@ -48,7 +48,7 @@ logger = logging.getLogger("mse_simulator.loadtest.experiment")
 
 PROJECT = "mse-experiment"
 # Apart from a development stack's ports, a gate run's and the load test's.
-PORTS = Ports(web=38090, postgres=35442, kafka=39102, flink_ui=38091)
+PORTS = Ports(web=38090, web_https=38453, postgres=35442, kafka=39102, flink_ui=38091)
 # Execution lets each bot send at most this many trading commands a second.
 BOT_COMMANDS_PER_SECOND = 2
 # Volatility is the spread of one-minute returns: three minutes give the two it needs at least.

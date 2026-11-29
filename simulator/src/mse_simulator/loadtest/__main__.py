@@ -55,7 +55,7 @@ logger = logging.getLogger("mse_simulator.loadtest")
 PROJECT = "mse-load"
 WEB_PORT = 38080
 # The load test's own ports, apart from a development stack's and a gate run's.
-PORTS = Ports(web=WEB_PORT, postgres=35432, kafka=39092, flink_ui=38081)
+PORTS = Ports(web=WEB_PORT, web_https=38443, postgres=35432, kafka=39092, flink_ui=38081)
 # Raises the publication backlog limit and records statement statistics while it measures.
 DIAGNOSTICS = str(Path("infra", "load-test", "compose.diagnostics.yaml"))
 P95_BUDGET = 0.150

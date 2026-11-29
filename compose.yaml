@@ -160,6 +160,11 @@ services:
         condition: service_started
     ports:
       - 127.0.0.1:${WEB_HOST_PORT:-8080}:8080
+      - 127.0.0.1:${WEB_HTTPS_HOST_PORT:-8443}:8443
+    # The HTTPS certificate. The volume keeps the self-signed one made on first start, so a browser's exception for it
+    # survives restarts; WEB_TLS_SOURCE set to a directory with an own tls.crt and tls.key uses those instead.
+    volumes:
+      - ${WEB_TLS_SOURCE:-web-tls}:/etc/nginx/tls
     healthcheck:
       test: [CMD, curl, -fsS, http://localhost:8080/healthz]
       interval: 10s
@@ -322,6 +327,7 @@ services:
 
 volumes:
   bot-tokens:
+  web-tls:
   postgres-data:
   kafka-data:
   flink-checkpoints:

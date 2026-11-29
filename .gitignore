@@ -15,6 +15,8 @@ application-local.yml
 application-local.yaml
 application-local.properties
 /secrets/
+# An own HTTPS certificate for the web container (WEB_TLS_SOURCE)
+/certs/
 /infra/secrets/
 /simulator/secrets/
 /simulator/credentials.local.json

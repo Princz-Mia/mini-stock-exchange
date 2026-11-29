@@ -13,6 +13,7 @@ $script:results = @()
 $script:currentLog = $null
 
 $webPort = 18080
+$webHttpsPort = 18443
 $kafkaPort = 29092
 
 function New-Secret {
@@ -50,6 +51,7 @@ $envLines = @(
     "MSE_SIMULATOR_TOKEN=$(New-Secret)"
     "MSE_SIMULATOR_REVISION=$revision"
     "WEB_HOST_PORT=$webPort"
+    "WEB_HTTPS_HOST_PORT=$webHttpsPort"
     'POSTGRES_HOST_PORT=25432'
     "KAFKA_HOST_PORT=$kafkaPort"
     'FLINK_UI_HOST_PORT=28081'
@@ -423,6 +425,8 @@ function Get-EveryNovaTotals {
 $trivyImage = 'ghcr.io/aquasecurity/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c'
 $gitleaksImage = 'ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
 $securityDir = Join-Path $runDir 'security'
+# A path relative to the repository, as the gate's other paths handed to Docker.
+$webCertificate = 'runtime\compat-gate\web-tls.crt'
 
 function Invoke-Trivy {
     param([string[]]$Arguments)
@@ -430,9 +434,16 @@ function Invoke-Trivy {
 }
 
 function Get-Headers {
-    # A response's headers in lower case, one per line, whatever the status.
-    param([string]$Path)
-    return ((& curl.exe -s -m 10 -o NUL -D - "http://localhost:$webPort$Path") -join "`n").ToLower()
+    # A response's headers in lower case, one per line, whatever the status. HTTPS trusts the web container's
+    # certificate, copied to $webCertificate.
+    param([string]$Url)
+    return ((& curl.exe -s -m 10 --cacert $webCertificate -o NUL -D - $Url) -join "`n").ToLower()
+}
+
+function Invoke-Https {
+    # curl over HTTPS to this stack, trusting its certificate; the output as one string.
+    param([string[]]$Arguments)
+    return ((& curl.exe -s -m 10 --cacert $webCertificate @Arguments) -join "`n")
 }
 
 function Get-SessionCookie {
@@ -609,22 +620,65 @@ try {
         Assert-Equal 'me' 'TRADER' (Invoke-RestMethod "$base/me" -WebSession $browser).roles
     }
 
-    Step 'Security: headers, the Secure cookie, ports on localhost only' {
-        # What a browser and the network see: security headers on every kind of response, the session cookie Secure
-        # exactly when the client used HTTPS, and nothing published beyond localhost.
-        foreach ($path in '/', '/api/v1/instruments', '/api/v1/nowhere') {
-            $headers = Get-Headers $path
-            Assert-Match "$path content security policy" "(?m)^content-security-policy: default-src 'self';.*frame-ancestors 'none'" $headers
-            Assert-Equal "$path nosniff, once" '1' ([regex]::Matches($headers, '(?m)^x-content-type-options: nosniff\r?$').Count)
-            Assert-Equal "$path never framed, once" '1' ([regex]::Matches($headers, '(?m)^x-frame-options: deny\r?$').Count)
-            Assert-Match "$path referrer policy" '(?m)^referrer-policy: no-referrer\r?$' $headers
-            if ($headers -match '(?m)^server: nginx/') { throw "$path names the nginx version" }
+    Step 'Security: HTTPS, headers, the Secure cookie, localhost ports' {
+        # What a browser and the network see: HTTPS with a certificate for this machine's names and nothing older than
+        # TLS 1.2, security headers on every kind of response over either scheme, the session cookie Secure exactly
+        # when the client used HTTPS, and nothing published beyond localhost.
+        $plainBase = "http://localhost:$webPort"
+        $secureBase = "https://localhost:$webHttpsPort"
+        # The certificate the web container made on its first start, trusted here as a browser trusts it once
+        # accepted, so each request checks it names the host asked for.
+        if (Test-Path $webCertificate) { Remove-Item -Force $webCertificate }
+        Invoke-Checked 'docker' ($compose + @('cp', 'web:/etc/nginx/tls/tls.crt', $webCertificate))
+        foreach ($url in "https://localhost:$webHttpsPort", "https://127.0.0.1:$webHttpsPort") {
+            Assert-Equal "$url/healthz, certificate verified" '200' (Invoke-Https @('-o', 'NUL', '-w', '%{http_code}', "$url/healthz"))
+        }
+        # Asked by a client that offers each protocol, so a refusal is the server's.
+        foreach ($version in 'tls1_3', 'tls1_2', 'tls1_1', 'tls1') {
+            $output = Invoke-InContainer 'web' @('sh', '-c', "openssl s_client -connect localhost:8443 -$version -cipher DEFAULT@SECLEVEL=0 < /dev/null 2>&1")
+            $handshake = ($output -split "`n" | Where-Object { $_ -match 'Cipher is|alert' }) -join ' '
+            if ($version -in 'tls1_3', 'tls1_2') { Assert-Match "$version accepted" 'Cipher is [A-Z0-9]' $handshake }
+            else { Assert-Match "$version refused" 'alert protocol version' $handshake }
+        }
+        foreach ($url in $plainBase, $secureBase) {
+            # The app, each service and the proxy's own 404. Execution sends HSTS over HTTPS, which the proxy drops.
+            foreach ($path in '/', '/api/v1/instruments', '/api/v1/auth/csrf', '/api/v1/nowhere') {
+                $headers = Get-Headers "$url$path"
+                Assert-Match "$url$path content security policy" "(?m)^content-security-policy: default-src 'self';.*frame-ancestors 'none'" $headers
+                Assert-Equal "$url$path nosniff, once" '1' ([regex]::Matches($headers, '(?m)^x-content-type-options: nosniff\r?$').Count)
+                Assert-Equal "$url$path never framed, once" '1' ([regex]::Matches($headers, '(?m)^x-frame-options: deny\r?$').Count)
+                Assert-Match "$url$path referrer policy" '(?m)^referrer-policy: no-referrer\r?$' $headers
+                if ($headers -match '(?m)^server: nginx/') { throw "$url$path names the nginx version" }
+                if ($headers -match '(?m)^strict-transport-security:') { throw "$url$path sends HSTS" }
+            }
         }
         $secure = Get-SessionCookie @{ 'X-Forwarded-Proto' = 'https' }
         Assert-Match 'session cookie behind HTTPS' '; Secure; HttpOnly; SameSite=Lax' $secure
         $plain = Get-SessionCookie @{}
         "session cookie over plain HTTP => $plain" | Add-Content -Encoding utf8 $script:currentLog
         if ($plain -match 'Secure') { throw "session cookie over plain HTTP is Secure: $plain" }
+        # Signed in over HTTPS itself, with no forwarded header, the cookie is Secure and works for the API. The body
+        # goes in a file: Windows PowerShell drops the quotes of JSON handed to a program as an argument.
+        $jar = Join-Path $runDir 'surface-cookies.txt'
+        $loginBody = Join-Path $runDir 'surface-login.json'
+        if (Test-Path $jar) { Remove-Item -Force $jar }
+        $csrf = Invoke-Https @('-b', $jar, '-c', $jar, "$secureBase/api/v1/auth/csrf") | ConvertFrom-Json
+        [System.IO.File]::WriteAllText($loginBody, (@{ username = 'trader'; password = $traderPassword } | ConvertTo-Json))
+        $login = Invoke-Https @('-o', 'NUL', '-D', '-', '-b', $jar, '-c', $jar, '-H', "$($csrf.headerName): $($csrf.token)", '-H', 'Content-Type: application/json', '--data-binary', "@$loginBody", "$secureBase/api/v1/auth/login")
+        Remove-Item -Force $loginBody
+        $cookie = ($login -split "`n" | Where-Object { $_ -match '^set-cookie: SESSION=' }) -join ''
+        Assert-Match 'session cookie over HTTPS' '; Secure; HttpOnly; SameSite=Lax' $cookie
+        Assert-Match 'the API over HTTPS with that cookie' '"username":"trader"' (Invoke-Https @('-b', $jar, "$secureBase/api/v1/me"))
+        # Both event streams' routes over HTTP/2, asked from the web container, whose curl speaks HTTP/2 where
+        # Windows' own does not, so both gate scripts check the same way. No market exists yet and the trader has no
+        # account until funded, so each stream can only say so here; the account stream step checks the frames.
+        $session = [regex]::Match($cookie, 'SESSION=[^;]+').Value
+        $answer = Invoke-InContainer 'web' @('curl', '-s', '-m', '10', '--http2', '--cacert', '/etc/nginx/tls/tls.crt', '-H', "Cookie: $session", '-w', '\nHTTP/%{http_version} %{http_code}', 'https://localhost:8443/api/v1/account-events')
+        Assert-Match 'account stream over HTTP/2, no account yet' '"code":"NO_TRADING_ACCOUNT"' $answer
+        Assert-Match 'account stream answers over HTTP/2' '(?m)^HTTP/2 403\r?$' $answer
+        $answer = Invoke-InContainer 'web' @('curl', '-s', '-m', '10', '--http2', '--cacert', '/etc/nginx/tls/tls.crt', '-w', '\nHTTP/%{http_version} %{http_code}', 'https://localhost:8443/api/v1/market-events?instrumentId=00000000-0000-0000-0000-000000000001')
+        Assert-Match 'market stream over HTTP/2, no market yet' '"code":"INSTRUMENT_NOT_FOUND"' $answer
+        Assert-Match 'market stream answers over HTTP/2' '(?m)^HTTP/2 404\r?$' $answer
         # Failed sign-ins are limited per username: five guesses for a name that doesn't exist, then the sixth waits.
         $base = "http://localhost:$webPort/api/v1"
         foreach ($guess in 1..6) {
@@ -777,7 +831,7 @@ try {
     Step 'Account stream: a trader hears their own changes through the proxy' {
         # Through the proxy, as a browser would: the trader's stream opens with a frame, and an order placed and
         # cancelled far below the market is heard at its own command sequence. Proves the route and that nothing
-        # buffers the frames.
+        # buffers the frames. Then both streams over HTTPS and HTTP/2.
         $trader = New-ApiSession 'trader' $traderPassword
         $cookie = $trader.Cookies.GetCookies("http://localhost:$webPort")['SESSION'].Value
         $out = Join-Path $runDir 'account-stream.txt'
@@ -796,6 +850,16 @@ try {
         "stream => $stream" | Add-Content -Encoding utf8 $script:currentLog
         Assert-Match 'a frame on connecting' 'event:account' $stream
         Assert-Match "a frame at the order's sequence $sequence" ('"accountVersion":"' + $sequence + '"') $stream
+        # From the web container, whose curl speaks HTTP/2 where Windows' own does not. Each stream's first frame
+        # comes within the three seconds, long before a heartbeat, so nothing on the way holds frames back.
+        foreach ($name in 'account', 'market') {
+            $path = "/api/v1/$name-events"
+            if ($name -eq 'market') { $path += "?instrumentId=$(Get-Nova)" }
+            $stream = Invoke-InContainer 'web' @('curl', '-s', '-N', '-m', '3', '--http2', '--cacert', '/etc/nginx/tls/tls.crt', '-D', '-', '-H', "Cookie: SESSION=$cookie", '-H', 'Accept: text/event-stream', "https://localhost:8443$path")
+            Assert-Match "$name stream over HTTP/2" '(?m)^HTTP/2 200' $stream
+            Assert-Match "$name stream is an event stream" '(?m)^content-type: text/event-stream' $stream
+            Assert-Match "$name stream's first frame over HTTP/2" "event:$name" $stream
+        }
     }
 
     Step 'Avro: JDK 25 > Kafka > Flink JDK 17 > Kafka > JDK 25' {

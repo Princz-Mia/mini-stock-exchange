@@ -33,6 +33,7 @@ class Ports:
     """The host ports a stack publishes, apart from every other stack's."""
 
     web: int
+    web_https: int
     postgres: int
     kafka: int
     flink_ui: int
@@ -84,6 +85,7 @@ class Stack:
             f"MSE_EXPORT_TOKEN={self.passwords['export']}",
             f"MSE_SIMULATOR_TOKEN={self.passwords['simulator']}",
             f"WEB_HOST_PORT={ports.web}",
+            f"WEB_HTTPS_HOST_PORT={ports.web_https}",
             f"POSTGRES_HOST_PORT={ports.postgres}",
             f"KAFKA_HOST_PORT={ports.kafka}",
             f"FLINK_UI_HOST_PORT={ports.flink_ui}",
